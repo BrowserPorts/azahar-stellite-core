@@ -1,6 +1,6 @@
 // Copyright 2016-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #include <QColorDialog>
 #include <QStandardItemModel>
@@ -145,8 +145,11 @@ void ConfigureGraphics::SetConfiguration() {
 
     ui->toggle_hw_shader->setChecked(Settings::values.use_hw_shader.GetValue());
     ui->toggle_accurate_mul->setChecked(Settings::values.shaders_accurate_mul.GetValue());
+    ui->toggle_fast_precision->setChecked(Settings::values.shaders_fast_precision.GetValue());
     ui->toggle_disk_shader_cache->setChecked(Settings::values.use_disk_shader_cache.GetValue());
     ui->toggle_vsync->setChecked(Settings::values.use_vsync.GetValue());
+    ui->toggle_limit_frames_ahead_of_gpu->setChecked(
+        Settings::values.use_limit_frames_ahead_of_gpu.GetValue());
     ui->toggle_skip_duplicate_frames->setChecked(
         Settings::values.use_skip_duplicate_frames.GetValue());
     ui->spirv_shader_gen->setChecked(Settings::values.spirv_shader_gen.GetValue());
@@ -179,6 +182,8 @@ void ConfigureGraphics::ApplyConfiguration() {
                                              use_hw_shader);
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.shaders_accurate_mul,
                                              ui->toggle_accurate_mul, shaders_accurate_mul);
+    ConfigurationShared::ApplyPerGameSetting(&Settings::values.shaders_fast_precision,
+                                             ui->toggle_fast_precision, shaders_fast_precision);
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.texture_sampling,
                                              ui->texture_sampling_combobox);
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.use_disk_shader_cache,
@@ -188,6 +193,9 @@ void ConfigureGraphics::ApplyConfiguration() {
     ConfigurationShared::ApplyPerGameSetting(&Settings::values.use_skip_duplicate_frames,
                                              ui->toggle_skip_duplicate_frames,
                                              use_skip_duplicate_frames);
+    ConfigurationShared::ApplyPerGameSetting(&Settings::values.use_limit_frames_ahead_of_gpu,
+                                             ui->toggle_limit_frames_ahead_of_gpu,
+                                             use_limit_frames_ahead_of_gpu);
     ConfigurationShared::ApplyPerGameSetting(
         &Settings::values.delay_game_render_thread_us, ui->delay_render_combo,
         [this](s32) { return ui->delay_render_slider->value(); });
@@ -212,6 +220,8 @@ void ConfigureGraphics::SetupPerGameUI() {
         ui->graphics_api_group->setEnabled(Settings::values.graphics_api.UsingGlobal());
         ui->toggle_hw_shader->setEnabled(Settings::values.use_hw_shader.UsingGlobal());
         ui->toggle_accurate_mul->setEnabled(Settings::values.shaders_accurate_mul.UsingGlobal());
+        ui->toggle_fast_precision->setEnabled(
+            Settings::values.shaders_fast_precision.UsingGlobal());
         ui->toggle_disk_shader_cache->setEnabled(
             Settings::values.use_disk_shader_cache.UsingGlobal());
         ui->toggle_vsync->setEnabled(ui->toggle_vsync->isEnabled() &&
@@ -219,6 +229,9 @@ void ConfigureGraphics::SetupPerGameUI() {
         ui->toggle_skip_duplicate_frames->setEnabled(
             ui->toggle_skip_duplicate_frames->isEnabled() &&
             Settings::values.use_skip_duplicate_frames.UsingGlobal());
+        ui->toggle_limit_frames_ahead_of_gpu->setEnabled(
+            ui->toggle_limit_frames_ahead_of_gpu->isEnabled() &&
+            Settings::values.use_limit_frames_ahead_of_gpu.UsingGlobal());
         ui->toggle_async_shaders->setEnabled(
             Settings::values.async_shader_compilation.UsingGlobal());
         ui->widget_texture_sampling->setEnabled(Settings::values.texture_sampling.UsingGlobal());
@@ -256,6 +269,8 @@ void ConfigureGraphics::SetupPerGameUI() {
                                             use_hw_shader);
     ConfigurationShared::SetColoredTristate(
         ui->toggle_accurate_mul, Settings::values.shaders_accurate_mul, shaders_accurate_mul);
+    ConfigurationShared::SetColoredTristate(
+        ui->toggle_fast_precision, Settings::values.shaders_fast_precision, shaders_fast_precision);
     ConfigurationShared::SetColoredTristate(ui->toggle_disk_shader_cache,
                                             Settings::values.use_disk_shader_cache,
                                             use_disk_shader_cache);
@@ -264,6 +279,9 @@ void ConfigureGraphics::SetupPerGameUI() {
     ConfigurationShared::SetColoredTristate(ui->toggle_skip_duplicate_frames,
                                             Settings::values.use_skip_duplicate_frames,
                                             use_skip_duplicate_frames);
+    ConfigurationShared::SetColoredTristate(ui->toggle_limit_frames_ahead_of_gpu,
+                                            Settings::values.use_limit_frames_ahead_of_gpu,
+                                            use_limit_frames_ahead_of_gpu);
     ConfigurationShared::SetColoredTristate(ui->toggle_async_shaders,
                                             Settings::values.async_shader_compilation,
                                             async_shader_compilation);

@@ -1,12 +1,17 @@
-// Copyright 2018-2025 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Copyright 2018-2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
+#include <functional>
+#include <limits>
 #include <mutex>
 #include <thread>
+#include <vector>
 #include <boost/serialization/vector.hpp>
 #include <teakra/teakra.h>
 #include "audio_core/lle/lle.h"
@@ -66,12 +71,20 @@ public:
 
     std::vector<Segment> segments;
     bool recv_data_on_start;
+    bool load_special_segment;
+    SegmentType special_segment_type;
+    u32 special_segment_address;
+    u32 special_segment_size;
 };
 
 Dsp1::Dsp1(std::span<const u8> raw) {
     Header header;
     std::memcpy(&header, raw.data(), sizeof(header));
     recv_data_on_start = header.recv_data_on_start != 0;
+    load_special_segment = header.load_special_segment != 0;
+    special_segment_type = header.special_segment_type;
+    special_segment_address = header.special_segment_address;
+    special_segment_size = header.special_segment_size;
     segments.reserve(header.num_segments);
     for (u32 i = 0; i < header.num_segments; ++i) {
         Segment segment;
@@ -125,9 +138,9 @@ static u8 PipeIndexToSlotIndex(u8 pipe_index, PipeDirection direction) {
 }
 
 struct DspLle::Impl final {
-    Impl(Core::Timing& timing, Memory::MemorySystem& memory, bool multithread)
-        : teakra(Teakra::UserConfig{.dsp_memory = memory.GetDspMemory(0)}), core_timing(timing),
-          multithread(multithread) {
+    Impl(Core::Timing& timing, Memory::MemorySystem& memory, bool multithread, bool use_jit)
+        : teakra(Teakra::UserConfig{.dsp_memory = memory.GetDspMemory(0), .use_jit = use_jit}),
+          core_timing(timing), multithread(multithread) {
         teakra_slice_event = core_timing.RegisterEvent(
             "DSP slice", [this](u64, int late) { TeakraSliceEvent(static_cast<u64>(late)); });
     }
@@ -161,10 +174,190 @@ struct DspLle::Impl final {
     static constexpr u32 DspDataOffset = 0x40000;
     static constexpr u32 TeakraSlice = 16384;
 
+    // Simulates the delay between the guest application writing commands and the DSP hardware
+    // receiving them. Without this delay, the events would arrive too quickly which causes issues
+    // inside the DSP firmware. Measured on a real console, and takes about 2650 cycles on average.
+    static constexpr u64 HostWriteLatency = 2650;
+
+    // In multi-thread mode the DSP thread runs in steps of at most this many cycles, so that it
+    // sees writes queued while it runs.
+    static constexpr u64 HostWritePollInterval = 2048;
+
+    struct HostWrite {
+        enum class Kind : u8 {
+            SetSemaphore,
+            SendData,
+        };
+        u64 arrival_cycle = 0;
+        Kind kind = Kind::SetSemaphore;
+        u8 index = 0;
+        u16 value = 0;
+    };
+    std::mutex host_mutex;
+    std::deque<HostWrite> host_writes;
+    std::array<bool, 3> index_data_pending{};
+    u64 last_arrival = 0;
+
+    // DSP cycles run since the component was loaded.
+    std::atomic<u64> dsp_cycles = 0;
+    // The end of the DSP step being run, an uper bound for the DSP's position and for the cycle
+    // of anything the step raises.
+    std::atomic<u64> step_end = 0;
+    // The DSP cycle that matches ARM tick sync_ticks. In single-thread mode a slice runs ahead,
+    // so this is the end of the last slice run. In multi-thread mode it is the start of the
+    // slice the DSP thread is running.
+    u64 sync_cycles = 0;
+    s64 sync_ticks = 0;
+
+    void QueueHostWrite(HostWrite::Kind kind, u8 index, u16 value) {
+        const s64 elapsed = std::max<s64>(core_timing.GetGlobalTicks() - sync_ticks, 0);
+        // The DSP runs at half the ARM clock.
+        const u64 arm_cycles = sync_cycles + static_cast<u64>(elapsed) / 2;
+        // When the DSP is ahead of the ARM, the latency counts from the end of its current step,
+        // so that a write never arrives sooner than that after the DSP's position.
+        std::lock_guard lock(host_mutex);
+        const u64 arrival =
+            std::max(std::max(arm_cycles, step_end.load()) + HostWriteLatency, last_arrival);
+        last_arrival = arrival;
+        host_writes.push_back({arrival, kind, index, value});
+    }
+
+    void ApplyHostWrite(const HostWrite& write) {
+        switch (write.kind) {
+        case HostWrite::Kind::SetSemaphore:
+            teakra.SetSemaphore(write.value);
+            break;
+        case HostWrite::Kind::SendData: {
+            {
+                std::lock_guard lock(host_mutex);
+                index_data_pending[write.index] = false;
+            }
+            teakra.SendData(write.index, write.value);
+            break;
+        }
+        }
+    }
+
+    void ResetTiming() {
+        {
+            std::lock_guard lock(host_mutex);
+            host_writes.clear();
+            index_data_pending = {};
+            last_arrival = 0;
+        }
+        {
+            std::lock_guard lock(interrupt_mutex);
+            pending_interrupts.clear();
+        }
+        step_end = 0;
+        dsp_cycles = 0;
+        sync_cycles = 0;
+        sync_ticks = core_timing.GetGlobalTicks();
+    }
+
+    // Interrupts for the ARM are delivered on the emulation thread once the ARM has synced past
+    // the slice that raised them.
+    struct PendingInterrupt {
+        enum class Kind : u8 {
+            Signal,
+            DrainDebugPipe,
+        };
+        u64 cycle = 0;
+        Kind kind = Kind::Signal;
+        Service::DSP::InterruptType type = Service::DSP::InterruptType::Zero;
+        DspPipe pipe = static_cast<DspPipe>(0);
+    };
+    std::function<void(Service::DSP::InterruptType type, DspPipe pipe)> interrupt_handler;
+    std::mutex interrupt_mutex;
+    std::deque<PendingInterrupt> pending_interrupts;
+
+    void QueueInterrupt(PendingInterrupt::Kind kind,
+                        Service::DSP::InterruptType type = Service::DSP::InterruptType::Zero,
+                        DspPipe pipe = static_cast<DspPipe>(0)) {
+        std::lock_guard lock(interrupt_mutex);
+        pending_interrupts.push_back({step_end, kind, type, pipe});
+    }
+
+    void DeliverInterrupts() {
+        std::vector<PendingInterrupt> interrupts;
+        {
+            std::lock_guard lock(interrupt_mutex);
+            while (!pending_interrupts.empty() && pending_interrupts.front().cycle <= sync_cycles) {
+                interrupts.push_back(pending_interrupts.front());
+                pending_interrupts.pop_front();
+            }
+        }
+        for (const auto& interrupt : interrupts) {
+            if (!loaded) {
+                continue;
+            }
+            switch (interrupt.kind) {
+            case PendingInterrupt::Kind::Signal:
+                if (interrupt_handler) {
+                    interrupt_handler(interrupt.type, interrupt.pipe);
+                }
+                break;
+            case PendingInterrupt::Kind::DrainDebugPipe:
+                ReadPipe(0, GetPipeReadableSize(0));
+                break;
+            }
+        }
+    }
+
+    void SetSemaphore(u16 value) {
+        QueueHostWrite(HostWrite::Kind::SetSemaphore, 0, value);
+    }
+
+    void SendData(u8 index, u16 value) {
+        {
+            std::lock_guard lock(host_mutex);
+            index_data_pending[index] = true;
+        }
+        QueueHostWrite(HostWrite::Kind::SendData, index, value);
+    }
+
+    bool SendDataIsEmpty(u8 index) {
+        std::lock_guard lock(host_mutex);
+        return !index_data_pending[index] && teakra.SendDataIsEmpty(index);
+    }
+
+    // Runs the DSP, applying queued host writes when appropriate.
+    void RunTeakra(u64 cycles) {
+        const u64 end = dsp_cycles + cycles;
+        while (true) {
+            const u64 now = dsp_cycles;
+            u64 next_arrival = std::numeric_limits<u64>::max();
+            std::vector<HostWrite> ready;
+            {
+                std::lock_guard lock(host_mutex);
+                while (!host_writes.empty() && host_writes.front().arrival_cycle <= now) {
+                    ready.push_back(host_writes.front());
+                    host_writes.pop_front();
+                }
+                if (!host_writes.empty()) {
+                    next_arrival = host_writes.front().arrival_cycle;
+                }
+            }
+            for (const auto& write : ready) {
+                ApplyHostWrite(write);
+            }
+            if (now >= end) {
+                break;
+            }
+            u64 step = std::min(end - now, next_arrival - now);
+            if (multithread) {
+                step = std::min(step, HostWritePollInterval);
+            }
+            step_end = now + step;
+            teakra.Run(static_cast<unsigned>(step));
+            dsp_cycles = now + step;
+        }
+    }
+
     void TeakraThread(bool completed_slice) {
         while (true) {
             if (!completed_slice)
-                teakra.Run(TeakraSlice);
+                RunTeakra(TeakraSlice);
             completed_slice = false;
             teakra_slice_barrier.Sync();
             if (stop_signal) {
@@ -218,9 +411,13 @@ struct DspLle::Impl final {
     void RunTeakraSlice() {
         if (multithread) {
             teakra_slice_barrier.Sync();
+            sync_cycles += TeakraSlice;
         } else {
-            teakra.Run(TeakraSlice);
+            RunTeakra(TeakraSlice);
+            sync_cycles = dsp_cycles;
         }
+        sync_ticks = core_timing.GetGlobalTicks();
+        DeliverInterrupts();
     }
 
     void TeakraSliceEvent(u64 late) {
@@ -296,9 +493,9 @@ struct DspLle::Impl final {
         }
         if (need_update) {
             UpdatePipeStatus(pipe_status);
-            while (!teakra.SendDataIsEmpty(2))
+            while (!SendDataIsEmpty(2))
                 RunTeakraSlice();
-            teakra.SendData(2, pipe_status.slot_index);
+            SendData(2, pipe_status.slot_index);
         }
     }
 
@@ -333,9 +530,9 @@ struct DspLle::Impl final {
         }
         if (need_update) {
             UpdatePipeStatus(pipe_status);
-            while (!teakra.SendDataIsEmpty(2))
+            while (!SendDataIsEmpty(2))
                 RunTeakraSlice();
-            teakra.SendData(2, pipe_status.slot_index);
+            SendData(2, pipe_status.slot_index);
         }
         return data;
     }
@@ -348,13 +545,14 @@ struct DspLle::Impl final {
         return size & PipeStatus::PtrMask;
     }
 
-    void LoadComponent(std::span<const u8> buffer) {
+    void LoadComponent(std::span<const u8> buffer, std::span<const u8> special_segment) {
         if (loaded) {
             LOG_ERROR(Audio_DSP, "Component already loaded!");
             return;
         }
 
         teakra.Reset();
+        ResetTiming();
 
         Dsp1 dsp(buffer);
         auto dsp_memory = teakra.GetDspMemory();
@@ -369,7 +567,9 @@ struct DspLle::Impl final {
             }
         }
 
-        // TODO: load special segment
+        if (dsp.load_special_segment) {
+            LoadSpecialSegment(dsp, special_segment);
+        }
 
         core_timing.ScheduleEvent(TeakraSlice, teakra_slice_event, 0);
 
@@ -401,6 +601,23 @@ struct DspLle::Impl final {
         }
     }
 
+    void LoadSpecialSegment(const Dsp1& dsp, std::span<const u8> special_segment) {
+        const bool is_program = dsp.special_segment_type == SegmentType::ProgramA ||
+                                dsp.special_segment_type == SegmentType::ProgramB;
+        const u32 space_words = is_program ? 0x20000 : 0x10000;
+        const u32 address = dsp.special_segment_address;
+        const u32 size = dsp.special_segment_size;
+        if (static_cast<u8>(dsp.special_segment_type) > static_cast<u8>(SegmentType::Data) ||
+            address >= space_words || address + size / 2 > space_words ||
+            size > special_segment.size()) {
+            LOG_ERROR(Audio_DSP, "Invalid special segment type={} address=0x{:X} size=0x{:X}",
+                      static_cast<u8>(dsp.special_segment_type), address, size);
+            return;
+        }
+        u8* base = teakra.GetDspMemory() + (is_program ? 0 : DspDataOffset);
+        std::memcpy(base + address * 2, special_segment.data(), size);
+    }
+
     void UnloadComponent() {
         if (!loaded) {
             LOG_ERROR(Audio_DSP, "Component not loaded!");
@@ -411,10 +628,10 @@ struct DspLle::Impl final {
 
         // Send finalization signal via command/reply register 2
         constexpr u16 FinalizeSignal = 0x8000;
-        while (!teakra.SendDataIsEmpty(2))
+        while (!SendDataIsEmpty(2))
             RunTeakraSlice();
 
-        teakra.SendData(2, FinalizeSignal);
+        SendData(2, FinalizeSignal);
 
         // Wait for completion
         while (!teakra.RecvDataIsReady(2))
@@ -438,8 +655,28 @@ bool DspLle::RecvDataIsReady(u32 register_number) const {
     return impl->teakra.RecvDataIsReady(register_number);
 }
 
+void DspLle::SendData(u32 register_number, u16 value) {
+    if (register_number >= 3) {
+        LOG_ERROR(Audio_DSP, "Invalid register_number {}", register_number);
+        return;
+    }
+    const u8 index = static_cast<u8>(register_number);
+    while (!impl->SendDataIsEmpty(index)) {
+        impl->RunTeakraSlice();
+    }
+    impl->SendData(index, value);
+}
+
+bool DspLle::SendDataIsEmpty(u32 register_number) const {
+    if (register_number >= 3) {
+        LOG_ERROR(Audio_DSP, "Invalid register_number {}", register_number);
+        return true;
+    }
+    return impl->SendDataIsEmpty(static_cast<u8>(register_number));
+}
+
 void DspLle::SetSemaphore(u16 semaphore_value) {
-    impl->teakra.SetSemaphore(semaphore_value);
+    impl->SetSemaphore(semaphore_value);
 }
 
 std::vector<u8> DspLle::PipeRead(DspPipe pipe_number, std::size_t length) {
@@ -456,20 +693,25 @@ void DspLle::PipeWrite(DspPipe pipe_number, std::span<const u8> buffer) {
 
 void DspLle::SetInterruptHandler(
     std::function<void(Service::DSP::InterruptType type, DspPipe pipe)> handler) {
-    impl->teakra.SetRecvDataHandler(0, [this, handler]() {
+    impl->interrupt_handler = std::move(handler);
+    auto Signal = [this](Service::DSP::InterruptType type, DspPipe pipe) {
+        impl->QueueInterrupt(Impl::PendingInterrupt::Kind::Signal, type, pipe);
+    };
+
+    impl->teakra.SetRecvDataHandler(0, [this, Signal]() {
         if (!impl->loaded) {
             return;
         }
-        handler(Service::DSP::InterruptType::Zero, static_cast<DspPipe>(0));
+        Signal(Service::DSP::InterruptType::Zero, static_cast<DspPipe>(0));
     });
-    impl->teakra.SetRecvDataHandler(1, [this, handler]() {
+    impl->teakra.SetRecvDataHandler(1, [this, Signal]() {
         if (!impl->loaded) {
             return;
         }
-        handler(Service::DSP::InterruptType::One, static_cast<DspPipe>(0));
+        Signal(Service::DSP::InterruptType::One, static_cast<DspPipe>(0));
     });
 
-    auto ProcessPipeEvent = [this, handler](bool event_from_data) {
+    auto ProcessPipeEvent = [this, Signal](bool event_from_data) {
         if (!impl->loaded)
             return;
 
@@ -479,6 +721,8 @@ void DspLle::SetInterruptHandler(
         } else {
             if ((teakra.GetSemaphore() & 0x8000) == 0)
                 return;
+            // The dsp module clears the bit every time it handles the interrupt.
+            teakra.ClearSemaphore(0x8000);
             impl->semaphore_signaled = true;
         }
         if (impl->semaphore_signaled && impl->data_signaled) {
@@ -491,10 +735,9 @@ void DspLle::SetInterruptHandler(
                 return;
             if (pipe == 0) {
                 // pipe 0 is for debug. 3DS automatically drains this pipe and discards the data
-                impl->ReadPipe(static_cast<u8>(pipe),
-                               impl->GetPipeReadableSize(static_cast<u8>(pipe)));
+                impl->QueueInterrupt(Impl::PendingInterrupt::Kind::DrainDebugPipe);
             } else {
-                handler(Service::DSP::InterruptType::Pipe, static_cast<DspPipe>(pipe));
+                Signal(Service::DSP::InterruptType::Pipe, static_cast<DspPipe>(pipe));
             }
         }
     };
@@ -503,20 +746,24 @@ void DspLle::SetInterruptHandler(
     impl->teakra.SetSemaphoreHandler([ProcessPipeEvent]() { ProcessPipeEvent(false); });
 }
 
-void DspLle::LoadComponent(std::span<const u8> buffer) {
-    impl->LoadComponent(buffer);
+void DspLle::LoadComponent(std::span<const u8> buffer, std::span<const u8, 0x214> filters) {
+    impl->LoadComponent(buffer, filters);
 }
 
 void DspLle::UnloadComponent() {
     impl->UnloadComponent();
 }
 
-DspLle::DspLle(Core::System& system, bool multithread)
-    : DspLle(system, system.Memory(), system.CoreTiming(), multithread) {}
+DspLle::DspLle(Core::System& system, bool multithread, bool use_jit)
+    : DspLle(system, system.Memory(), system.CoreTiming(), multithread, use_jit) {}
 
 DspLle::DspLle(Core::System& system, Memory::MemorySystem& memory, Core::Timing& timing,
-               bool multithread)
-    : DspInterface(system), impl(std::make_unique<Impl>(timing, memory, multithread)) {
+               bool multithread, bool use_jit)
+    : DspInterface(system), system(system),
+      impl(std::make_unique<Impl>(timing, memory, multithread, use_jit)) {
+    if (use_jit && !IsJitSupported()) {
+        LOG_WARNING(Audio_DSP, "The DSP JIT is not supported on this host, using the interpreter");
+    }
     Teakra::AHBMCallback ahbm;
     ahbm.read8 = [&memory](u32 address) -> u8 {
         return *memory.GetFCRAMPointer(address - Memory::FCRAM_PADDR);
@@ -567,9 +814,9 @@ void DspLle::ResumeAfterStateLoad() {
 
 template <class Archive>
 void DspLle::serialize(Archive& ar, const unsigned int) {
-    u32 version = 1;
+    u32 version = 2;
     ar & version;
-    if (version != 1)
+    if (version != 2)
         throw std::runtime_error("Unsupported LLE audio state version");
     bool loaded = impl->loaded;
     bool completed_slice = impl->multithread && loaded;
@@ -578,6 +825,80 @@ void DspLle::serialize(Archive& ar, const unsigned int) {
     ar & impl->pipe_base_waddr;
     ar & impl->semaphore_signaled;
     ar & impl->data_signaled;
+
+    u64 dsp_cycles = impl->dsp_cycles.load();
+    u64 step_end = impl->step_end.load();
+    ar & dsp_cycles;
+    ar & step_end;
+    ar & impl->sync_cycles;
+    ar & impl->sync_ticks;
+    ar & impl->last_arrival;
+    for (auto& pending : impl->index_data_pending) {
+        ar & pending;
+    }
+
+    u32 host_write_count = static_cast<u32>(impl->host_writes.size());
+    ar & host_write_count;
+    if constexpr (Archive::is_loading::value) {
+        impl->host_writes.clear();
+        for (u32 i = 0; i < host_write_count; ++i) {
+            Impl::HostWrite w;
+            u8 kind = 0;
+            ar & w.arrival_cycle;
+            ar & kind;
+            ar & w.index;
+            ar & w.value;
+            w.kind = static_cast<Impl::HostWrite::Kind>(kind);
+            if (w.kind == Impl::HostWrite::Kind::SendData &&
+                w.index >= impl->index_data_pending.size()) {
+                throw std::runtime_error("Invalid LLE host write index");
+            }
+            impl->host_writes.push_back(w);
+        }
+    } else {
+        for (const auto& w : impl->host_writes) {
+            u64 arrival_cycle = w.arrival_cycle;
+            u8 kind = static_cast<u8>(w.kind);
+            u8 index = w.index;
+            u16 value = w.value;
+            ar & arrival_cycle;
+            ar & kind;
+            ar & index;
+            ar & value;
+        }
+    }
+
+    u32 pending_interrupt_count = static_cast<u32>(impl->pending_interrupts.size());
+    ar & pending_interrupt_count;
+    if constexpr (Archive::is_loading::value) {
+        impl->pending_interrupts.clear();
+        for (u32 i = 0; i < pending_interrupt_count; ++i) {
+            Impl::PendingInterrupt p;
+            u8 kind = 0;
+            u32 type = 0;
+            u32 pipe = 0;
+            ar & p.cycle;
+            ar & kind;
+            ar & type;
+            ar & pipe;
+            p.kind = static_cast<Impl::PendingInterrupt::Kind>(kind);
+            p.type = static_cast<Service::DSP::InterruptType>(type);
+            p.pipe = static_cast<DspPipe>(pipe);
+            impl->pending_interrupts.push_back(p);
+        }
+    } else {
+        for (const auto& p : impl->pending_interrupts) {
+            u64 cycle = p.cycle;
+            u8 kind = static_cast<u8>(p.kind);
+            u32 type = static_cast<u32>(p.type);
+            u32 pipe = static_cast<u32>(p.pipe);
+            ar & cycle;
+            ar & kind;
+            ar & type;
+            ar & pipe;
+        }
+    }
+
     std::vector<u8> state;
     if constexpr (Archive::is_saving::value)
         state = impl->teakra.SaveState();
@@ -585,6 +906,8 @@ void DspLle::serialize(Archive& ar, const unsigned int) {
     if constexpr (Archive::is_loading::value) {
         if (completed_slice != (impl->multithread && loaded))
             throw std::runtime_error("LLE audio state thread mode mismatch");
+        impl->dsp_cycles.store(dsp_cycles);
+        impl->step_end.store(step_end);
         impl->teakra.LoadState(state);
         impl->loaded = loaded;
         impl->restored_completed_slice = completed_slice;
@@ -593,4 +916,7 @@ void DspLle::serialize(Archive& ar, const unsigned int) {
 
 SERIALIZE_IMPL(DspLle)
 
+bool DspLle::IsJitSupported() {
+    return Teakra::Teakra::IsJitSupported();
+}
 } // namespace AudioCore

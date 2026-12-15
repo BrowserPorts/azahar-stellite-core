@@ -1,6 +1,6 @@
 // Copyright 2017-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 #include <iostream>
 #include <memory>
@@ -249,6 +249,16 @@ void ReloadInputDevices() {
         return;
     }
     udp->ReloadUDPClient();
+}
+
+BatteryState GetSystemBatteryState() {
+#ifdef HAVE_SDL2
+    BatteryState new_state{};
+    sdl->GetSystemBatteryState(new_state.percentage, new_state.charging);
+    return new_state;
+#else
+    return BatteryState{};
+#endif
 }
 
 namespace Polling {

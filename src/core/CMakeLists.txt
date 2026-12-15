@@ -16,10 +16,6 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     core.h
     core_timing.cpp
     core_timing.h
-    dumping/backend.cpp
-    dumping/backend.h
-    dumping/ffmpeg_backend.cpp
-    dumping/ffmpeg_backend.h
     file_sys/archive_artic.cpp
     file_sys/archive_artic.h
     file_sys/archive_backend.cpp
@@ -202,6 +198,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     hle/service/am/am_sys.h
     hle/service/am/am_u.cpp
     hle/service/am/am_u.h
+    hle/service/am/trust_chain.cpp
+    hle/service/am/trust_chain.h
     hle/service/apt/applet_manager.cpp
     hle/service/apt/applet_manager.h
     hle/service/apt/apt.cpp
@@ -481,9 +479,18 @@ if (ENABLE_BUILTIN_KEYBLOB)
     target_sources(citra_core PRIVATE hw/default_keys.h)
 endif()
 
+if(ENABLE_FFMPEG)
+    target_sources(citra_core PRIVATE
+        dumping/backend.cpp
+        dumping/backend.h
+        dumping/ffmpeg_backend.cpp
+        dumping/ffmpeg_backend.h
+    )
+endif()
+
 create_target_directory_groups(citra_core)
 
-target_link_libraries(citra_core PUBLIC citra_common PRIVATE audio_core network video_core)
+target_link_libraries(citra_core PUBLIC citra_common PRIVATE audio_core network video_core input_common)
 target_link_libraries(citra_core PRIVATE Boost::boost Boost::serialization Boost::iostreams httplib)
 target_link_libraries(citra_core PUBLIC dds-ktx PRIVATE cryptopp fmt lodepng open_source_archives)
 
@@ -493,6 +500,9 @@ endif()
 
 if (ENABLE_SCRIPTING)
     target_compile_definitions(citra_core PUBLIC -DENABLE_SCRIPTING)
+    if (ENABLE_SCRIPTING_SYNC)
+        target_compile_definitions(citra_core PUBLIC -DENABLE_SCRIPTING_SYNC)
+    endif()
     target_sources(citra_core PRIVATE
         rpc/packet.cpp
         rpc/packet.h
@@ -515,7 +525,7 @@ if (ENABLE_GDBSTUB)
     )
 endif()
 
-if(NOT EMSCRIPTEN)
+if (NOT EMSCRIPTEN)
     target_sources(citra_core PRIVATE
         arm/dyncom/arm_dyncom.cpp
         arm/dyncom/arm_dyncom.h
@@ -540,6 +550,11 @@ if(NOT EMSCRIPTEN)
         arm/skyeye_common/vfp/vfpinstr.cpp
         arm/skyeye_common/vfp/vfpsingle.cpp
     )
+endif()
+
+if (ENABLE_FFMPEG)
+    target_link_libraries(citra_core PRIVATE ${FFMPEG_LIBRARIES})
+    target_include_directories(citra_core PRIVATE ${FFMPEG_INCLUDE_DIRS})
 endif()
 
 if (EMSCRIPTEN OR "x86_64" IN_LIST ARCHITECTURE OR "arm64" IN_LIST ARCHITECTURE)

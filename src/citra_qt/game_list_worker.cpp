@@ -1,10 +1,10 @@
 // Copyright 2018-2026 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 // Copyright 2018 yuzu emulator team
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #include <memory>
 #include <string>
@@ -34,7 +34,9 @@ GameListWorker::GameListWorker(QVector<UISettings::GameDir>& game_dirs,
                                const CompatibilityList& compatibility_list,
                                const PlayTime::PlayTimeManager& play_time_manager_)
     : game_dirs(game_dirs), compatibility_list(compatibility_list),
-      play_time_manager{play_time_manager_} {}
+      play_time_manager{play_time_manager_} {
+    icons.load();
+}
 
 GameListWorker::~GameListWorker() = default;
 
@@ -70,23 +72,7 @@ void GameListWorker::AddFstEntriesToGameList(const std::string& dir_path, unsign
             loader->ReadExtdataId(extdata_id);
 
             std::vector<u8> smdh;
-            // Look for an update icon if available
-            if (!(program_id & ~0x00040000FFFFFFFF)) {
-                std::string update_path = Service::AM::GetTitleContentPath(
-                    Service::FS::MediaType::SDMC, program_id | 0x0000000E00000000);
-                if (FileUtil::Exists(update_path)) {
-                    std::unique_ptr<Loader::AppLoader> update_loader =
-                        Loader::GetLoader(update_path);
-                    if (update_loader) {
-                        update_loader->ReadIcon(smdh);
-                    }
-                }
-            }
-
-            if (!Loader::IsValidSMDH(smdh)) {
-                // Read the original smdh if there is no valid update smdh
-                loader->ReadIcon(smdh);
-            }
+            loader->ReadIcon(smdh, true);
 
             const auto system_title = ((program_id >> 32) & 0xFFFFFFFF) == 0x00040010;
             if (Loader::IsValidSMDH(smdh)) {
@@ -117,8 +103,9 @@ void GameListWorker::AddFstEntriesToGameList(const std::string& dir_path, unsign
                                          loader->GetFileType() == Loader::FileType::CCI),
                     new GameListItemCompat(compatibility),
                     new GameListItemRegion(smdh),
-                    new GameListItem(QString::fromStdString(Loader::GetFileTypeString(
-                        loader->GetFileType(), loader->IsFileCompressed()))),
+                    new GameListItem(QString::fromStdString(
+                        Loader::GetFileTypeString(loader->GetFileType(), loader->IsFileCompressed(),
+                                                  loader->IsFileBundle()))),
                     new GameListItemSize(FileUtil::GetSize(physical_name)),
                     new GameListItemPlayTime(play_time_manager.GetPlayTime(program_id)),
                 },
@@ -152,7 +139,9 @@ void GameListWorker::run() {
                     "00040002");
             watch_list.append(games_path);
             watch_list.append(demos_path);
-            auto* const game_list_dir = new GameListDir(game_dir, GameListItemType::InstalledDir);
+
+            auto* const game_list_dir =
+                new GameListDir(game_dir, icons, GameListItemType::InstalledDir);
             emit DirEntryReady(game_list_dir);
             AddFstEntriesToGameList(games_path.toStdString(), 2, game_list_dir,
                                     Service::FS::MediaType::SDMC);
@@ -163,13 +152,14 @@ void GameListWorker::run() {
                 QString::fromStdString(FileUtil::GetUserPath(FileUtil::UserPath::NANDDir)) +
                 QStringLiteral("00000000000000000000000000000000/title/00040010");
             watch_list.append(path);
-            auto* const game_list_dir = new GameListDir(game_dir, GameListItemType::SystemDir);
+            auto* const game_list_dir =
+                new GameListDir(game_dir, icons, GameListItemType::SystemDir);
             emit DirEntryReady(game_list_dir);
             AddFstEntriesToGameList(path.toStdString(), 2, game_list_dir,
                                     Service::FS::MediaType::NAND);
         } else {
             watch_list.append(game_dir.path);
-            auto* const game_list_dir = new GameListDir(game_dir);
+            auto* const game_list_dir = new GameListDir(game_dir, icons);
             emit DirEntryReady(game_list_dir);
             AddFstEntriesToGameList(game_dir.path.toStdString(), game_dir.deep_scan ? 256 : 0,
                                     game_list_dir, Service::FS::MediaType::GameCard);

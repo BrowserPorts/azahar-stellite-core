@@ -350,10 +350,13 @@ public:
         }
     }
 
-    void SignalInterrupt(u32 i) override {
+    void SignalInterrupt(u32 i, s32 source_delay = 0) override {
+        (void)source_delay;
         interrupt_pending[i] = true;
     }
-    void SignalVectoredInterrupt(u32 address, bool context_switch) override {
+    void SignalVectoredInterrupt(u32 address, bool context_switch,
+                                 s32 source_delay = 0) override {
+        (void)source_delay;
         vinterrupt_address = address;
         vinterrupt_pending = true;
         vinterrupt_context_switch = context_switch;

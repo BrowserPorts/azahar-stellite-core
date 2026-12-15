@@ -106,8 +106,6 @@ add_library(citra_qt STATIC EXCLUDE_FROM_ALL
     debugger/graphics/graphics_breakpoints_p.h
     debugger/graphics/graphics_cmdlists.cpp
     debugger/graphics/graphics_cmdlists.h
-    debugger/graphics/graphics_surface.cpp
-    debugger/graphics/graphics_surface.h
     debugger/graphics/graphics_tracing.cpp
     debugger/graphics/graphics_tracing.h
     debugger/ipc/record_dialog.cpp
@@ -126,15 +124,6 @@ add_library(citra_qt STATIC EXCLUDE_FROM_ALL
     debugger/wait_tree.cpp
     debugger/wait_tree.h
     discord.h
-    dumping/dumping_dialog.cpp
-    dumping/dumping_dialog.h
-    dumping/dumping_dialog.ui
-    dumping/option_set_dialog.cpp
-    dumping/option_set_dialog.h
-    dumping/option_set_dialog.ui
-    dumping/options_dialog.cpp
-    dumping/options_dialog.h
-    dumping/options_dialog.ui
     game_list.cpp
     game_list.h
     game_list_p.h
@@ -204,6 +193,20 @@ add_library(citra_qt STATIC EXCLUDE_FROM_ALL
 
 target_include_directories(citra_qt PUBLIC ${CMAKE_BINARY_DIR}/src)
 
+if(ENABLE_FFMPEG)
+    target_sources(citra_qt PRIVATE
+        dumping/dumping_dialog.cpp
+        dumping/dumping_dialog.h
+        dumping/dumping_dialog.ui
+        dumping/option_set_dialog.cpp
+        dumping/option_set_dialog.h
+        dumping/option_set_dialog.ui
+        dumping/options_dialog.cpp
+        dumping/options_dialog.h
+        dumping/options_dialog.ui
+    )
+endif()
+
 if (APPLE)
   target_sources(citra_qt PUBLIC
     qt_swizzle.h
@@ -218,6 +221,19 @@ file(GLOB COMPAT_LIST
      ${PROJECT_BINARY_DIR}/dist/compatibility_list/compatibility_list.json)
 file(GLOB_RECURSE ICONS ${PROJECT_SOURCE_DIR}/dist/icons/*)
 file(GLOB_RECURSE THEMES ${PROJECT_SOURCE_DIR}/dist/qt_themes/*)
+
+if (ENABLE_SURFACE_VIEWER)
+    target_sources(citra_qt PRIVATE
+        debugger/debug_work_queue.cpp
+        debugger/debug_work_queue.h
+        debugger/graphics/graphics_surface.cpp
+        debugger/graphics/graphics_surface.h
+        debugger/graphics/graphics_surface_cache.cpp
+        debugger/graphics/graphics_surface_cache.h
+        debugger/graphics/graphics_surface_ops.cpp
+        debugger/graphics/graphics_surface_ops.h
+    )
+endif()
 
 if (ENABLE_QT_UPDATE_CHECKER)
     target_link_libraries(citra_qt PRIVATE httplib json-headers)
@@ -366,6 +382,12 @@ endif()
 if (ENABLE_WEB_SERVICE)
     target_link_libraries(citra_qt PRIVATE web_service)
 endif()
+
+if (ENABLE_FFMPEG)
+    target_link_libraries(citra_qt PRIVATE ${FFMPEG_LIBRARIES})
+    target_include_directories(citra_qt PRIVATE ${FFMPEG_INCLUDE_DIRS})
+endif()
+
 
 if (CITRA_USE_PRECOMPILED_HEADERS)
     target_precompile_headers(citra_qt PRIVATE precompiled_headers.h)

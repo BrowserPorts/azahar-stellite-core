@@ -1,10 +1,10 @@
-// Copyright 2022-2025 Citra Emulator Project / Azahar Emulator Project
-// Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Copyright 2022-2026 Citra Emulator Project / Azahar Emulator Project
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
 
 // Copyright 2020 yuzu Emulator Project
 // Licensed under GPLv2 or any later version
-// Refer to the license.txt file included.
+// Refer to the misc/licenses/gplv2.txt file included.
 
 #include <utility>
 #include <vector>
@@ -39,7 +39,7 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const QString
     game_config = std::make_unique<QtConfig>(config_file_name, QtConfig::ConfigType::PerGameConfig);
 
     const bool is_powered_on = system.IsPoweredOn();
-    audio_tab = std::make_unique<ConfigureAudio>(is_powered_on, this);
+    audio_tab = std::make_unique<ConfigureAudio>(system, is_powered_on, this);
     general_tab = std::make_unique<ConfigureGeneral>(this);
     enhancements_tab = std::make_unique<ConfigureEnhancements>(this);
     layout_tab = std::make_unique<ConfigureLayout>(this);
@@ -159,11 +159,11 @@ void ConfigurePerGame::LoadConfiguration() {
     }
 
     std::string title;
-    if (loader->ReadTitle(title) == Loader::ResultStatus::Success)
+    if (loader->ReadTitle(title, false) == Loader::ResultStatus::Success)
         ui->display_name->setText(QString::fromStdString(title));
 
     std::vector<u8> bytes;
-    if (loader->ReadIcon(bytes) == Loader::ResultStatus::Success) {
+    if (loader->ReadIcon(bytes, false) == Loader::ResultStatus::Success) {
         scene->clear();
 
         QPixmap map = GetQPixmapFromSMDH(bytes);
@@ -173,8 +173,8 @@ void ConfigurePerGame::LoadConfiguration() {
 
     ui->display_filepath->setText(QString::fromStdString(filename));
 
-    ui->display_format->setText(QString::fromStdString(
-        Loader::GetFileTypeString(loader->GetFileType(), loader->IsFileCompressed())));
+    ui->display_format->setText(QString::fromStdString(Loader::GetFileTypeString(
+        loader->GetFileType(), loader->IsFileCompressed(), loader->IsFileBundle())));
 
     const auto valueText = ReadableByteSize(FileUtil::GetSize(filename));
     ui->display_size->setText(valueText);
