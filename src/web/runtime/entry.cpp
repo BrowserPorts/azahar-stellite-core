@@ -258,7 +258,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE u32 azahar_install_cia(const char* path) {
             bool executable = false;
             auto loader = Loader::GetLoader(Service::AM::GetTitleContentPath(media, title_id));
             if (loader) {
-                loader->ReadTitle(title);
+                loader->ReadTitle(title, true);
                 loader->IsExecutable(executable);
             }
             std::array<char, 17> id{};
@@ -300,7 +300,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE const char* azahar_installed_titles() {
                 auto loader = Loader::GetLoader(path);
                 if (!loader) continue;
                 std::string title;
-                loader->ReadTitle(title);
+                loader->ReadTitle(title, true);
                 bool executable = false;
                 loader->IsExecutable(executable);
                 FileSys::TitleMetadata metadata;

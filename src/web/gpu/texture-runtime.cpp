@@ -231,7 +231,7 @@ void Surface::UploadCustom(const Material* material_, u32 level) {
     upload(normal, material_->Map(MapType::Normal));
 }
 
-void Surface::ScaleUp(u32 scale) {
+void Surface::ScaleUp(u32 scale, u8) {
     if (scale <= res_scale) return;
     const u32 previous = Handle();
     const u32 next = runtime.CreateTexture(width * scale, height * scale, levels,

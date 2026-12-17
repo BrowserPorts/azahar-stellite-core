@@ -111,7 +111,9 @@ void Rasterizer::DrawBatch(std::span<const u8> vertices, u32 program,
     const auto helper = cache.GetFramebufferSurfaces(using_color, using_depth);
     const auto* framebuffer = helper.Framebuffer();
     const auto draw_rect = helper.DrawRect();
-    if ((!framebuffer->ColorHandle() && !framebuffer->DepthHandle()) || !draw_rect.GetArea()) {
+    const auto placements = helper.Placements();
+    if ((!framebuffer->ColorHandle() && !framebuffer->DepthHandle()) || !draw_rect.GetArea() ||
+        placements.empty()) {
         return;
     }
     const auto scissor = helper.Scissor();
@@ -142,7 +144,7 @@ void Rasterizer::DrawBatch(std::span<const u8> vertices, u32 program,
         .alpha_dest = static_cast<u32>(blend.factor_dest_a.Value()), .blend_color = om.blend_const.raw,
         .logic_op = static_cast<u32>(om.logic_op.Value()),
         .texture0_type = static_cast<u32>(regs.texturing.texture0.type.Value()),
-        .shadow = shadow, .viewport = helper.Viewport(),
+        .shadow = shadow, .viewport = placements.front().viewport,
         .scissor = {draw_rect.left, draw_rect.bottom, draw_rect.GetWidth(), draw_rect.GetHeight()},
     };
     const auto textures = regs.texturing.GetTextures();
@@ -165,41 +167,45 @@ void Rasterizer::DrawBatch(std::span<const u8> vertices, u32 program,
     }
     SyncLookupTables();
     const Pica::Shader::FSConfig config{regs};
-    const std::array<std::span<const std::byte>, 4> state_parts{
-        std::as_bytes(std::span{&state, 1}), std::as_bytes(std::span{&config, 1}),
-        std::as_bytes(std::span{&vs_data, 1}), std::as_bytes(std::span{&fs_data, 1}),
-    };
     constexpr std::size_t state_size =
         sizeof(state) + sizeof(config) + sizeof(vs_data) + sizeof(fs_data);
-    bool same_state = !program && immediate_state_valid && immediate_state.size() == state_size;
-    if (same_state) {
-        std::size_t offset = 0;
-        for (const auto part : state_parts) {
-            if (!EqualDrawStateBytes(immediate_state.data() + offset, part)) {
-                same_state = false;
-                break;
+    for (const auto& [viewport, rect] : placements) {
+        state.viewport = viewport;
+        state.scissor = {rect.left, rect.bottom, rect.GetWidth(), rect.GetHeight()};
+        const std::array<std::span<const std::byte>, 4> state_parts{
+            std::as_bytes(std::span{&state, 1}), std::as_bytes(std::span{&config, 1}),
+            std::as_bytes(std::span{&vs_data, 1}), std::as_bytes(std::span{&fs_data, 1}),
+        };
+        bool same_state = !program && immediate_state_valid && immediate_state.size() == state_size;
+        if (same_state) {
+            std::size_t offset = 0;
+            for (const auto part : state_parts) {
+                if (!EqualDrawStateBytes(immediate_state.data() + offset, part)) {
+                    same_state = false;
+                    break;
+                }
+                offset += part.size();
             }
-            offset += part.size();
         }
-    }
-    immediate_state_valid = false;
-    WebGPU::DrawTriangles(&state, reinterpret_cast<const u8*>(&config), sizeof(config),
-                          vertices.data(), static_cast<u32>(vertices.size()),
-                          reinterpret_cast<const u8*>(&vs_data), reinterpret_cast<const u8*>(&fs_data),
-                          program, reinterpret_cast<const u8*>(uniforms), indices.data(),
-                          static_cast<u32>(indices.size_bytes()), same_state);
-    // Publish the comparison state only after the draw was queued.
-    if (program) {
-        immediate_state.clear();
-    } else if (!same_state) {
-        immediate_state.resize(state_size);
-        std::size_t offset = 0;
-        for (const auto part : state_parts) {
-            std::memcpy(immediate_state.data() + offset, part.data(), part.size());
-            offset += part.size();
+        immediate_state_valid = false;
+        WebGPU::DrawTriangles(&state, reinterpret_cast<const u8*>(&config), sizeof(config),
+                              vertices.data(), static_cast<u32>(vertices.size()),
+                              reinterpret_cast<const u8*>(&vs_data), reinterpret_cast<const u8*>(&fs_data),
+                              program, reinterpret_cast<const u8*>(uniforms), indices.data(),
+                              static_cast<u32>(indices.size_bytes()), same_state);
+        // Publish the comparison state only after the draw was queued.
+        if (program) {
+            immediate_state.clear();
+        } else if (!same_state) {
+            immediate_state.resize(state_size);
+            std::size_t offset = 0;
+            for (const auto part : state_parts) {
+                std::memcpy(immediate_state.data() + offset, part.data(), part.size());
+                offset += part.size();
+            }
         }
+        immediate_state_valid = !program;
     }
-    immediate_state_valid = !program;
 }
 
 bool Rasterizer::AccelerateDrawBatch(bool is_indexed) {
@@ -395,8 +401,8 @@ void Rasterizer::SyncLookupTables() {
         uniform = static_cast<int>(offset);
         upload(2, offset, std::span{proctex_color}.subspan(offset, 256));
     };
-    if (pica.proctex.lut_dirty) color_lut(pica.proctex.color_table, 0, fs_data.proctex_lut_offset);
-    if (pica.proctex.diff_lut_dirty) color_lut(pica.proctex.color_diff_table, 256, fs_data.proctex_diff_lut_offset);
+    if (pica.proctex.color_lut_dirty) color_lut(pica.proctex.color_table, 0, fs_data.proctex_lut_offset);
+    if (pica.proctex.color_diff_lut_dirty) color_lut(pica.proctex.color_diff_table, 256, fs_data.proctex_diff_lut_offset);
     pica.proctex.table_dirty = 0;
 }
 

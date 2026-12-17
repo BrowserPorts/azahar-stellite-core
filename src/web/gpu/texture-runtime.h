@@ -18,9 +18,13 @@ public:
     u64 GetResourceTick() { return tick++; }
     // Immutable uploads and draw commands run in order on the graphics worker.
     u64 GetResourceFreeTick() const { return tick; }
+    u64 GetResourceRecycleTick() const { return GetResourceFreeTick(); }
     void Finish();
     VideoCore::StagingData FindStaging(u32 size, bool upload);
     bool NeedsConversion(const Surface& surface) const;
+    bool SupportsCustomFormat(VideoCore::CustomPixelFormat pixel_format) const {
+        return pixel_format <= VideoCore::CustomPixelFormat::ASTC8;
+    }
     bool Reinterpret(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
     bool ClearTexture(Surface& surface, const VideoCore::TextureClear& clear);
     bool CopyTextures(Surface& source, Surface& dest, std::span<const VideoCore::TextureCopy> copies);
@@ -60,7 +64,7 @@ public:
     void Upload(const VideoCore::BufferTextureCopy& copy, const VideoCore::StagingData& staging);
     void Download(const VideoCore::BufferTextureCopy& copy, const VideoCore::StagingData& staging);
     void UploadCustom(const VideoCore::Material* material, u32 level);
-    void ScaleUp(u32 scale);
+    void ScaleUp(u32 scale, u8 new_sample_count = 1);
 
 private:
     void Destroy();
