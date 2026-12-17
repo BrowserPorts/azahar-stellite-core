@@ -63,6 +63,10 @@ public:
     u32 GetInternalBytesPerPixel() const { return pixel_format == VideoCore::PixelFormat::D16 ? 2 : 4; }
     void Upload(const VideoCore::BufferTextureCopy& copy, const VideoCore::StagingData& staging);
     void Download(const VideoCore::BufferTextureCopy& copy, const VideoCore::StagingData& staging);
+#ifdef ENABLE_SURFACE_VIEWER
+    void DownloadScaledForDebug(const VideoCore::BufferTextureCopy& copy,
+                                const VideoCore::StagingData& staging);
+#endif
     void UploadCustom(const VideoCore::Material* material, u32 level);
     void ScaleUp(u32 scale, u8 new_sample_count = 1);
 

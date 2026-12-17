@@ -220,6 +220,16 @@ void Surface::Download(const BufferTextureCopy& copy, const StagingData& staging
                     staging.mapped.data(), bytes);
 }
 
+#ifdef ENABLE_SURFACE_VIEWER
+void Surface::DownloadScaledForDebug(const BufferTextureCopy& copy, const StagingData& staging) {
+    const auto& rect = copy.texture_rect;
+    const u32 bytes = rect.GetArea() * GetInternalBytesPerPixel();
+    ASSERT(bytes <= staging.mapped.size());
+    DownloadTexture(Handle(), rect.left, rect.bottom, rect.GetWidth(), rect.GetHeight(),
+                    copy.texture_level, staging.mapped.data(), bytes);
+}
+#endif
+
 void Surface::UploadCustom(const Material* material_, u32 level) {
     const auto upload = [&](u32 handle, const CustomTexture* texture) {
         if (!texture || !handle) return;
