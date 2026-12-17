@@ -3,6 +3,7 @@
 // Refer to the LICENSE.txt file included.
 
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -107,12 +108,16 @@ struct TarArchiveImpl {
             if (!name.starts_with(".") && h.type == MTAR_TREG) {
                 // File starts at the current header position plus TAR_HEADER_SIZE
                 const u64 position = file->Tell() + TAR_HEADER_SIZE;
-                // The file data must be fully inside the archive.
-                if (position > archive_size || h.size > archive_size - position) {
+                // The file data must be fully inside the archive and representable in size_t.
+                constexpr u64 max_size_t = std::numeric_limits<std::size_t>::max();
+                if (position > archive_size || h.size > archive_size - position ||
+                    position > max_size_t || h.size > max_size_t) {
                     return Fail();
                 }
                 file_infos.emplace_back(TarArchive::TarFileInfo{
-                    .name = std::string(name), .position = position, .size = h.size});
+                    .name = std::string(name),
+                    .position = static_cast<std::size_t>(position),
+                    .size = static_cast<std::size_t>(h.size)});
             }
 
             if (mtar_next(&tar) != MTAR_ESUCCESS) {
